@@ -1,0 +1,70 @@
+name: Exhibit
+
+on:
+  # Run the base branch's workflow, not a workflow supplied by the contributor.
+  # The scanner fetches Git objects only. Never check out or execute PR code here.
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  scan:
+    name: Scan commit history
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      statuses: write
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      STATUS_CONTEXT: security/gitleaks
+    steps:
+      - name: Mark the PR head pending
+        if: github.event_name == 'pull_request_target'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --silent --method POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f context="$STATUS_CONTEXT" -f state=pending -f description='Checking all proposed commits for secrets' \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+      - name: Install checksum-pinned Gitleaks
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 \
+            --output gitleaks.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tgz' | sha256sum --check --strict
+          tar -xzf gitleaks.tgz gitleaks
+
+      - name: Scan the proposed commits or main history
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          git init --quiet --bare history.git
+          refs=("$HEAD_SHA")
+          range="$HEAD_SHA"
+          if [[ -n "$BASE_SHA" ]]; then
+            refs+=("$BASE_SHA")
+            range="$BASE_SHA..$HEAD_SHA"
+          fi
+          git -C history.git fetch --quiet --no-tags --no-recurse-submodules \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "${refs[@]}"
+          ./gitleaks git --no-banner --redact=100 --ignore-gitleaks-allow --max-archive-depth=2 \
+            --log-opts="--full-history -m --no-ext-diff --no-textconv $range" history.git
+
+      - name: Report the required status on the actual PR head
+        if: always() && github.event_name == 'pull_request_target'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          state=failure; description='Secret scan failed; inspect the redacted workflow log'
+          if [[ "$JOB_STATUS" == success ]]; then state=success; description='No secrets detected in the proposed commits'; fi
+          gh api --silent --method POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f context="$STATUS_CONTEXT" -f state="$state" -f description="$description" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
